@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 final _rng = Random();
@@ -47,14 +49,34 @@ class Space {
 
 class Member {
   final String id;
-  final String name;
-  final String emoji;
-  final Color color;
+  String name;
+  String emoji;
+  Color color;
   String spaceId;
+  // 프로필 사진 (base64). 없으면 emoji를 표시
+  String? photo;
+  Uint8List? _bytes;
+  String? _bytesSrc;
   // space 안에서의 위치 (0.0 ~ 1.0 비율, 저장하지 않음)
   double fx = _rng.nextDouble();
   double fy = _rng.nextDouble();
-  Member(this.id, this.name, this.emoji, this.color, this.spaceId);
+
+  Member(this.id, this.name, this.emoji, this.color, this.spaceId,
+      {this.photo});
+
+  Uint8List? get photoBytes {
+    final p = photo;
+    if (p == null) return null;
+    if (_bytesSrc != p) {
+      try {
+        _bytes = base64Decode(p);
+      } catch (_) {
+        _bytes = null;
+      }
+      _bytesSrc = p;
+    }
+    return _bytes;
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -62,6 +84,7 @@ class Member {
         'emoji': emoji,
         'color': color.toARGB32(),
         'spaceId': spaceId,
+        'photo': photo,
       };
 
   factory Member.fromJson(Map<String, dynamic> j) => Member(
@@ -70,6 +93,7 @@ class Member {
         j['emoji'] as String,
         Color(j['color'] as int),
         j['spaceId'] as String,
+        photo: j['photo'] as String?,
       );
 }
 
@@ -118,6 +142,46 @@ const List<Color> kMemberColors = [
 ];
 
 bool _sameColor(Color a, Color b) => a.toARGB32() == b.toARGB32();
+
+/// 원형 아바타: 사진이 있으면 사진, 없으면 이모지
+class _Avatar extends StatelessWidget {
+  final String emoji;
+  final Color color;
+  final Uint8List? photo;
+  final double size;
+  const _Avatar({
+    required this.emoji,
+    required this.color,
+    required this.size,
+    this.photo,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.25),
+        shape: BoxShape.circle,
+        border: Border.all(color: color, width: size >= 60 ? 3 : 2),
+      ),
+      child: photo != null
+          ? Image.memory(
+              photo!,
+              width: double.infinity,
+              height: double.infinity,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (_, __, ___) =>
+                  Text(emoji, style: TextStyle(fontSize: size * 0.55)),
+            )
+          : Text(emoji, style: TextStyle(fontSize: size * 0.55)),
+    );
+  }
+}
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -240,8 +304,10 @@ class _HomePageState extends State<HomePage> {
     await _save();
   }
 
-  Future<void> _pickSpace(Member m) async {
-    final picked = await showModalBottomSheet<String>(
+  // ---------- 구성원 ----------
+
+  Future<void> _memberMenu(Member m) async {
+    final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
@@ -252,30 +318,113 @@ class _HomePageState extends State<HomePage> {
             children: [
               Padding(
                 padding: const EdgeInsets.all(8),
-                child: Text('${m.name} ${m.emoji} 어디로 이동할까요?',
-                    style: Theme.of(ctx).textTheme.titleMedium),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _Avatar(
+                      emoji: m.emoji,
+                      color: m.color,
+                      photo: m.photoBytes,
+                      size: 32,
+                    ),
+                    const SizedBox(width: 8),
+                    Text('${m.name} 어디로 이동할까요?',
+                        style: Theme.of(ctx).textTheme.titleMedium),
+                  ],
+                ),
               ),
               for (final s in spaces)
                 ListTile(
                   leading: Text(s.icon, style: const TextStyle(fontSize: 26)),
                   title: Text(s.name),
                   trailing: s.id == m.spaceId ? const Icon(Icons.check) : null,
-                  onTap: () => Navigator.pop(ctx, s.id),
+                  onTap: () => Navigator.pop(ctx, 'space:${s.id}'),
                 ),
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.edit),
+                title: const Text('구성원 수정'),
+                onTap: () => Navigator.pop(ctx, 'edit'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: Colors.red),
+                title: const Text('구성원 삭제',
+                    style: TextStyle(color: Colors.red)),
+                onTap: () => Navigator.pop(ctx, 'delete'),
+              ),
             ],
           ),
         ),
       ),
     );
-    if (picked != null && picked != m.spaceId) {
-      setState(() {
-        m.spaceId = picked;
-        m.fx = _rng.nextDouble();
-        m.fy = _rng.nextDouble();
-      });
+    if (action == null) return;
+    if (action.startsWith('space:')) {
+      final id = action.substring(6);
+      if (id != m.spaceId) {
+        setState(() {
+          m.spaceId = id;
+          m.fx = _rng.nextDouble();
+          m.fy = _rng.nextDouble();
+        });
+        _save();
+      }
+    } else if (action == 'edit') {
+      await _editMember(m);
+    } else if (action == 'delete') {
+      await _deleteMember(m);
+    }
+  }
+
+  Future<void> _addMember() async {
+    final result = await showDialog<Member>(
+      context: context,
+      builder: (ctx) => _MemberDialog(startSpaceId: spaces.first.id),
+    );
+    if (result != null) {
+      setState(() => members.add(result));
       _save();
     }
   }
+
+  Future<void> _editMember(Member m) async {
+    final result = await showDialog<Member>(
+      context: context,
+      builder: (ctx) => _MemberDialog(initial: m, startSpaceId: m.spaceId),
+    );
+    if (result == null) return;
+    setState(() {
+      m.name = result.name;
+      m.emoji = result.emoji;
+      m.color = result.color;
+      m.photo = result.photo;
+    });
+    _save();
+  }
+
+  Future<void> _deleteMember(Member m) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('${m.name} 삭제'),
+        content: const Text('이 구성원을 삭제할까요?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('취소'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('삭제'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    setState(() => members.removeWhere((x) => x.id == m.id));
+    _save();
+  }
+
+  // ---------- Space ----------
 
   Future<void> _addSpace() async {
     final result = await showDialog<Space>(
@@ -284,17 +433,6 @@ class _HomePageState extends State<HomePage> {
     );
     if (result != null) {
       setState(() => spaces.add(result));
-      _save();
-    }
-  }
-
-  Future<void> _addMember() async {
-    final result = await showDialog<Member>(
-      context: context,
-      builder: (ctx) => _AddMemberDialog(startSpaceId: spaces.first.id),
-    );
-    if (result != null) {
-      setState(() => members.add(result));
       _save();
     }
   }
@@ -386,6 +524,8 @@ class _HomePageState extends State<HomePage> {
     _save();
   }
 
+  // ---------- 화면 ----------
+
   @override
   Widget build(BuildContext context) {
     if (!_loaded) {
@@ -433,7 +573,7 @@ class _HomePageState extends State<HomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('캐릭터를 누르면 이동, space의 ⋮ 버튼으로 수정/삭제'),
+                const Text('캐릭터를 누르면 이동/수정/삭제, space의 ⋮ 버튼으로 수정/삭제'),
                 const SizedBox(height: 12),
                 LayoutBuilder(
                   builder: (context, constraints) {
@@ -489,19 +629,14 @@ class _HomePageState extends State<HomePage> {
       width: charW,
       height: charH,
       child: GestureDetector(
-        onTap: () => _pickSpace(m),
+        onTap: () => _memberMenu(m),
         child: Column(
           children: [
-            Container(
-              width: 40,
-              height: 40,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: m.color.withValues(alpha: 0.25),
-                shape: BoxShape.circle,
-                border: Border.all(color: m.color, width: 2),
-              ),
-              child: Text(m.emoji, style: const TextStyle(fontSize: 22)),
+            _Avatar(
+              emoji: m.emoji,
+              color: m.color,
+              photo: m.photoBytes,
+              size: 40,
             ),
             const SizedBox(height: 2),
             Text(m.name,
@@ -687,23 +822,67 @@ class _SpaceDialogState extends State<_SpaceDialog> {
   }
 }
 
-class _AddMemberDialog extends StatefulWidget {
+/// 구성원 추가/수정 공용 다이얼로그 (initial이 있으면 수정)
+class _MemberDialog extends StatefulWidget {
+  final Member? initial;
   final String startSpaceId;
-  const _AddMemberDialog({required this.startSpaceId});
+  const _MemberDialog({this.initial, required this.startSpaceId});
 
   @override
-  State<_AddMemberDialog> createState() => _AddMemberDialogState();
+  State<_MemberDialog> createState() => _MemberDialogState();
 }
 
-class _AddMemberDialogState extends State<_AddMemberDialog> {
-  final _controller = TextEditingController();
-  String _emoji = kAnimals.first;
-  Color _color = kMemberColors.first;
+class _MemberDialogState extends State<_MemberDialog> {
+  late final TextEditingController _controller;
+  late String _emoji;
+  late Color _color;
+  String? _photo;
+
+  bool get _isEdit => widget.initial != null;
+
+  Uint8List? get _photoBytes {
+    final p = _photo;
+    if (p == null) return null;
+    try {
+      return base64Decode(p);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initial?.name ?? '');
+    _emoji = widget.initial?.emoji ?? kAnimals.first;
+    _color = widget.initial?.color ?? kMemberColors.first;
+    _photo = widget.initial?.photo;
+  }
 
   @override
   void dispose() {
     _controller.dispose();
     super.dispose();
+  }
+
+  Future<void> _pickPhoto() async {
+    try {
+      final x = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 256,
+        maxHeight: 256,
+        imageQuality: 80,
+      );
+      if (x == null) return;
+      final bytes = await x.readAsBytes();
+      if (!mounted) return;
+      setState(() => _photo = base64Encode(bytes));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('사진을 불러오지 못했어요')),
+      );
+    }
   }
 
   void _submit() {
@@ -712,11 +891,12 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
     Navigator.pop(
       context,
       Member(
-        DateTime.now().millisecondsSinceEpoch.toString(),
+        widget.initial?.id ?? DateTime.now().millisecondsSinceEpoch.toString(),
         name,
         _emoji,
         _color,
         widget.startSpaceId,
+        photo: _photo,
       ),
     );
   }
@@ -724,23 +904,36 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('구성원 추가'),
+      title: Text(_isEdit ? '구성원 수정' : '구성원 추가'),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Center(
-              child: Container(
-                width: 64,
-                height: 64,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: _color.withValues(alpha: 0.25),
-                  shape: BoxShape.circle,
-                  border: Border.all(color: _color, width: 3),
-                ),
-                child: Text(_emoji, style: const TextStyle(fontSize: 34)),
+              child: _Avatar(
+                emoji: _emoji,
+                color: _color,
+                photo: _photoBytes,
+                size: 72,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Center(
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _pickPhoto,
+                    icon: const Icon(Icons.photo_library_outlined, size: 18),
+                    label: const Text('사진 선택'),
+                  ),
+                  if (_photo != null)
+                    TextButton(
+                      onPressed: () => setState(() => _photo = null),
+                      child: const Text('사진 삭제'),
+                    ),
+                ],
               ),
             ),
             const SizedBox(height: 8),
@@ -752,7 +945,7 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
               onSubmitted: (_) => _submit(),
             ),
             const SizedBox(height: 8),
-            const Text('캐릭터'),
+            const Text('캐릭터 (사진 대신 사용)'),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -760,18 +953,23 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
               children: [
                 for (final e in kAnimals)
                   GestureDetector(
-                    onTap: () => setState(() => _emoji = e),
+                    onTap: () => setState(() {
+                      _emoji = e;
+                      _photo = null;
+                    }),
                     child: Container(
                       width: 40,
                       height: 40,
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(10),
-                        color: e == _emoji
+                        color: (_photo == null && e == _emoji)
                             ? _color.withValues(alpha: 0.25)
                             : Colors.transparent,
                         border: Border.all(
-                          color: e == _emoji ? _color : Colors.grey.shade300,
+                          color: (_photo == null && e == _emoji)
+                              ? _color
+                              : Colors.grey.shade300,
                           width: 2,
                         ),
                       ),
@@ -781,7 +979,7 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
               ],
             ),
             const SizedBox(height: 16),
-            const Text('색상'),
+            const Text('테두리 색상'),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -815,7 +1013,10 @@ class _AddMemberDialogState extends State<_AddMemberDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('취소'),
         ),
-        FilledButton(onPressed: _submit, child: const Text('추가')),
+        FilledButton(
+          onPressed: _submit,
+          child: Text(_isEdit ? '저장' : '추가'),
+        ),
       ],
     );
   }
