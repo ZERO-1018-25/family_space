@@ -1,4 +1,9 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:flutter/material.dart';
+
+final _rng = Random();
 
 void main() => runApp(const FamilySpaceApp());
 
@@ -30,6 +35,9 @@ class Member {
   final String emoji;
   final Color color;
   String spaceId;
+  // space 안에서의 위치 (0.0 ~ 1.0 비율)
+  double fx = _rng.nextDouble();
+  double fy = _rng.nextDouble();
   Member(this.id, this.name, this.emoji, this.color, this.spaceId);
 }
 
@@ -75,6 +83,7 @@ class _HomePageState extends State<HomePage> {
   static const double gap = 12;
   static const double charW = 52;
   static const double charH = 62;
+  static const double headerH = 48;
 
   final List<Space> spaces = [
     const Space('home', '집', '🏠', Colors.orange),
@@ -89,6 +98,31 @@ class _HomePageState extends State<HomePage> {
     Member('m3', '나', '🐱', Colors.teal, 'school'),
     Member('m4', '동생', '🐶', Colors.amber, 'home'),
   ];
+
+  Timer? _wanderTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _wanderTimer = Timer.periodic(const Duration(milliseconds: 1800), (_) {
+      if (!mounted) return;
+      setState(() {
+        for (final m in members) {
+          // 매번 모두 움직이지 않고 일부만 조금씩 이동
+          if (_rng.nextDouble() < 0.6) {
+            m.fx = (m.fx + (_rng.nextDouble() - 0.5) * 0.5).clamp(0.0, 1.0);
+            m.fy = (m.fy + (_rng.nextDouble() - 0.5) * 0.5).clamp(0.0, 1.0);
+          }
+        }
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _wanderTimer?.cancel();
+    super.dispose();
+  }
 
   Future<void> _pickSpace(Member m) async {
     final picked = await showModalBottomSheet<String>(
@@ -117,7 +151,13 @@ class _HomePageState extends State<HomePage> {
         ),
       ),
     );
-    if (picked != null) setState(() => m.spaceId = picked);
+    if (picked != null && picked != m.spaceId) {
+      setState(() {
+        m.spaceId = picked;
+        m.fx = _rng.nextDouble();
+        m.fy = _rng.nextDouble();
+      });
+    }
   }
 
   Future<void> _addSpace() async {
@@ -203,17 +243,16 @@ class _HomePageState extends State<HomePage> {
 
   Widget _buildMember(Member m, double cardW) {
     final idx = spaces.indexWhere((s) => s.id == m.spaceId);
-    final inSpace = members.where((o) => o.spaceId == m.spaceId).toList();
-    final k = inSpace.indexOf(m);
-    final perRow = ((cardW - 16) / charW).floor().clamp(1, 6);
+    final roamW = max(0.0, cardW - 16 - charW);
+    final roamH = max(0.0, cardH - headerH - charH - 6);
 
-    final left = (idx % 2) * (cardW + gap) + 10 + (k % perRow) * charW;
-    final top = (idx ~/ 2) * (cardH + gap) + 52 + (k ~/ perRow) * charH;
+    final left = (idx % 2) * (cardW + gap) + 8 + m.fx * roamW;
+    final top = (idx ~/ 2) * (cardH + gap) + headerH + m.fy * roamH;
 
     return AnimatedPositioned(
       key: ValueKey(m.id),
-      duration: const Duration(milliseconds: 600),
-      curve: Curves.easeInOutCubic,
+      duration: const Duration(milliseconds: 1500),
+      curve: Curves.easeInOut,
       left: left,
       top: top,
       width: charW,
