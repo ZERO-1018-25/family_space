@@ -25,11 +25,12 @@ class Space {
 }
 
 class Member {
+  final String id;
   final String name;
   final String emoji;
   final Color color;
   String spaceId;
-  Member(this.name, this.emoji, this.color, this.spaceId);
+  Member(this.id, this.name, this.emoji, this.color, this.spaceId);
 }
 
 const List<String> kSpaceIcons = [
@@ -45,6 +46,21 @@ const List<Color> kSpaceColors = [
   Colors.red,
   Colors.pink,
   Colors.teal,
+];
+
+const List<String> kAnimals = [
+  '🐻', '🐰', '🐱', '🐶', '🦊', '🐼', '🐯', '🐸', '🐵', '🐥', '🦁', '🐷',
+];
+
+const List<Color> kMemberColors = [
+  Colors.brown,
+  Colors.pink,
+  Colors.teal,
+  Colors.amber,
+  Colors.blue,
+  Colors.purple,
+  Colors.green,
+  Colors.red,
 ];
 
 class HomePage extends StatefulWidget {
@@ -68,10 +84,10 @@ class _HomePageState extends State<HomePage> {
   ];
 
   final List<Member> members = [
-    Member('아빠', '🐻', Colors.brown, 'work'),
-    Member('엄마', '🐰', Colors.pink, 'home'),
-    Member('나', '🐱', Colors.teal, 'school'),
-    Member('동생', '🐶', Colors.amber, 'home'),
+    Member('m1', '아빠', '🐻', Colors.brown, 'work'),
+    Member('m2', '엄마', '🐰', Colors.pink, 'home'),
+    Member('m3', '나', '🐱', Colors.teal, 'school'),
+    Member('m4', '동생', '🐶', Colors.amber, 'home'),
   ];
 
   Future<void> _pickSpace(Member m) async {
@@ -112,6 +128,14 @@ class _HomePageState extends State<HomePage> {
     if (result != null) setState(() => spaces.add(result));
   }
 
+  Future<void> _addMember() async {
+    final result = await showDialog<Member>(
+      context: context,
+      builder: (ctx) => _AddMemberDialog(startSpaceId: spaces.first.id),
+    );
+    if (result != null) setState(() => members.add(result));
+  }
+
   @override
   Widget build(BuildContext context) {
     final rows = (spaces.length / 2).ceil();
@@ -119,16 +143,30 @@ class _HomePageState extends State<HomePage> {
 
     return Scaffold(
       appBar: AppBar(title: const Text('우리 가족 Space')),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _addSpace,
-        icon: const Icon(Icons.add_location_alt),
-        label: const Text('Space 추가'),
+      floatingActionButton: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          FloatingActionButton.extended(
+            heroTag: 'addMember',
+            onPressed: _addMember,
+            icon: const Icon(Icons.person_add),
+            label: const Text('구성원 추가'),
+          ),
+          const SizedBox(height: 12),
+          FloatingActionButton.extended(
+            heroTag: 'addSpace',
+            onPressed: _addSpace,
+            icon: const Icon(Icons.add_location_alt),
+            label: const Text('Space 추가'),
+          ),
+        ],
       ),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 480),
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 160),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -173,7 +211,7 @@ class _HomePageState extends State<HomePage> {
     final top = (idx ~/ 2) * (cardH + gap) + 52 + (k ~/ perRow) * charH;
 
     return AnimatedPositioned(
-      key: ValueKey(m.name),
+      key: ValueKey(m.id),
       duration: const Duration(milliseconds: 600),
       curve: Curves.easeInOutCubic,
       left: left,
@@ -316,6 +354,138 @@ class _AddSpaceDialogState extends State<_AddSpaceDialog> {
               runSpacing: 8,
               children: [
                 for (final c in kSpaceColors)
+                  GestureDetector(
+                    onTap: () => setState(() => _color = c),
+                    child: Container(
+                      width: 32,
+                      height: 32,
+                      decoration: BoxDecoration(
+                        color: c,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: c == _color ? Colors.black : Colors.transparent,
+                          width: 3,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('취소'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('추가')),
+      ],
+    );
+  }
+}
+
+class _AddMemberDialog extends StatefulWidget {
+  final String startSpaceId;
+  const _AddMemberDialog({required this.startSpaceId});
+
+  @override
+  State<_AddMemberDialog> createState() => _AddMemberDialogState();
+}
+
+class _AddMemberDialogState extends State<_AddMemberDialog> {
+  final _controller = TextEditingController();
+  String _emoji = kAnimals.first;
+  Color _color = kMemberColors.first;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final name = _controller.text.trim();
+    if (name.isEmpty) return;
+    Navigator.pop(
+      context,
+      Member(
+        DateTime.now().millisecondsSinceEpoch.toString(),
+        name,
+        _emoji,
+        _color,
+        widget.startSpaceId,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('구성원 추가'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 64,
+                height: 64,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: _color.withValues(alpha: 0.25),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: _color, width: 3),
+                ),
+                child: Text(_emoji, style: const TextStyle(fontSize: 34)),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              maxLength: 6,
+              decoration: const InputDecoration(labelText: '이름 (예: 할머니)'),
+              onSubmitted: (_) => _submit(),
+            ),
+            const SizedBox(height: 8),
+            const Text('캐릭터'),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final e in kAnimals)
+                  GestureDetector(
+                    onTap: () => setState(() => _emoji = e),
+                    child: Container(
+                      width: 40,
+                      height: 40,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        color: e == _emoji
+                            ? _color.withValues(alpha: 0.25)
+                            : Colors.transparent,
+                        border: Border.all(
+                          color: e == _emoji ? _color : Colors.grey.shade300,
+                          width: 2,
+                        ),
+                      ),
+                      child: Text(e, style: const TextStyle(fontSize: 20)),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            const Text('색상'),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final c in kMemberColors)
                   GestureDetector(
                     onTap: () => setState(() => _color = c),
                     child: Container(
