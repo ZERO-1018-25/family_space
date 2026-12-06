@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -30,13 +31,29 @@ class Space {
   final String name;
   final String icon;
   final Color color;
-  const Space(this.id, this.name, this.icon, this.color);
+  final double? lat;
+  final double? lng;
+  final double radius; // 미터
+  const Space(
+    this.id,
+    this.name,
+    this.icon,
+    this.color, {
+    this.lat,
+    this.lng,
+    this.radius = 100,
+  });
+
+  bool get hasLocation => lat != null && lng != null;
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
         'icon': icon,
         'color': color.toARGB32(),
+        'lat': lat,
+        'lng': lng,
+        'radius': radius,
       };
 
   factory Space.fromJson(Map<String, dynamic> j) => Space(
@@ -44,6 +61,9 @@ class Space {
         j['name'] as String,
         j['icon'] as String,
         Color(j['color'] as int),
+        lat: (j['lat'] as num?)?.toDouble(),
+        lng: (j['lng'] as num?)?.toDouble(),
+        radius: (j['radius'] as num?)?.toDouble() ?? 100,
       );
 }
 
@@ -143,6 +163,44 @@ const List<Color> kMemberColors = [
 
 bool _sameColor(Color a, Color b) => a.toARGB32() == b.toARGB32();
 
+// ---------- 위치 헬퍼 ----------
+
+/// 위치 권한/서비스 확인. 문제가 있으면 안내 메시지, 괜찮으면 null
+Future<String?> ensureLocationPermission() async {
+  try {
+    final enabled = await Geolocator.isLocationServiceEnabled();
+    if (!enabled) return '기기의 위치 서비스가 꺼져 있어요';
+    var perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (perm == LocationPermission.denied) return '위치 권한이 거부됐어요';
+    if (perm == LocationPermission.deniedForever) {
+      return '위치 권한이 차단돼 있어요. 브라우저/기기 설정에서 허용해 주세요';
+    }
+    return null;
+  } catch (_) {
+    return '위치 기능을 사용할 수 없어요';
+  }
+}
+
+/// 현재 위치 1회 조회. (위치, 오류 메시지)
+Future<({Position? pos, String? error})> fetchCurrentPosition() async {
+  final err = await ensureLocationPermission();
+  if (err != null) return (pos: null, error: err);
+  try {
+    final p = await Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        timeLimit: Duration(seconds: 15),
+      ),
+    );
+    return (pos: p, error: null);
+  } catch (_) {
+    return (pos: null, error: '현재 위치를 가져오지 못했어요');
+  }
+}
+
 /// 원형 아바타: 사진이 있으면 사진, 없으면 이모지
 class _Avatar extends StatelessWidget {
   final String emoji;
@@ -199,9 +257,16 @@ class _HomePageState extends State<HomePage> {
 
   final List<Space> spaces = _defaultSpaces();
   final List<Member> members = _defaultMembers();
+  String? meId; // 내 캐릭터
 
   bool _loaded = false;
   Timer? _wanderTimer;
+
+  bool _tracking = false;
+  String _status = '';
+  StreamSubscription<Position>? _posSub;
+
+  Member? get _me => members.where((m) => m.id == meId).firstOrNull;
 
   @override
   void initState() {
@@ -223,6 +288,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _wanderTimer?.cancel();
+    _posSub?.cancel();
     super.dispose();
   }
 
@@ -255,6 +321,8 @@ class _HomePageState extends State<HomePage> {
           mem.spaceId = spaces.first.id;
         }
       }
+      meId = prefs.getString('meId');
+      if (!members.any((x) => x.id == meId)) meId = null;
     } catch (_) {
       // 읽기에 실패하면 기본 데이터로 시작
     }
@@ -269,9 +337,21 @@ class _HomePageState extends State<HomePage> {
           'spaces', jsonEncode(spaces.map((e) => e.toJson()).toList()));
       await prefs.setString(
           'members', jsonEncode(members.map((e) => e.toJson()).toList()));
+      if (meId != null) {
+        await prefs.setString('meId', meId!);
+      } else {
+        await prefs.remove('meId');
+      }
     } catch (_) {
       // 저장 실패는 무시 (앱은 계속 동작)
     }
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _reset() async {
@@ -293,6 +373,7 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (ok != true) return;
+    await _stopTracking();
     setState(() {
       spaces
         ..clear()
@@ -300,13 +381,112 @@ class _HomePageState extends State<HomePage> {
       members
         ..clear()
         ..addAll(_defaultMembers());
+      meId = null;
     });
     await _save();
+  }
+
+  // ---------- 위치 추적 ----------
+
+  Future<void> _stopTracking() async {
+    await _posSub?.cancel();
+    _posSub = null;
+    if (!mounted) return;
+    setState(() {
+      _tracking = false;
+      _status = '';
+    });
+  }
+
+  Future<void> _toggleTracking() async {
+    if (_tracking) {
+      await _stopTracking();
+      return;
+    }
+    if (_me == null) {
+      _snack('먼저 캐릭터를 눌러 "내 캐릭터로 지정"을 해주세요');
+      return;
+    }
+    if (!spaces.any((s) => s.hasLocation)) {
+      _snack('위치가 설정된 space가 없어요. space 수정에서 "현재 위치로 설정"을 해주세요');
+      return;
+    }
+    final err = await ensureLocationPermission();
+    if (err != null) {
+      _snack(err);
+      return;
+    }
+    try {
+      _posSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 10,
+        ),
+      ).listen(
+        _onPosition,
+        onError: (_) {
+          if (!mounted) return;
+          setState(() => _status = '위치를 받지 못하고 있어요');
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _tracking = true;
+        _status = '위치 확인 중...';
+      });
+    } catch (_) {
+      _snack('위치 추적을 시작하지 못했어요');
+    }
+  }
+
+  void _onPosition(Position p) {
+    if (!mounted) return;
+    final me = _me;
+    if (me == null) return;
+
+    Space? inside; // 반경 안 + 가장 가까운 곳
+    double insideD = double.infinity;
+    Space? nearest;
+    double nearestD = double.infinity;
+
+    for (final s in spaces) {
+      if (!s.hasLocation) continue;
+      final d = Geolocator.distanceBetween(p.latitude, p.longitude, s.lat!, s.lng!);
+      if (d < nearestD) {
+        nearestD = d;
+        nearest = s;
+      }
+      if (d <= s.radius && d < insideD) {
+        insideD = d;
+        inside = s;
+      }
+    }
+
+    var moved = false;
+    setState(() {
+      if (nearest == null) {
+        _status = '위치가 설정된 space가 없어요';
+        return;
+      }
+      if (inside != null) {
+        _status = '📍 ${inside.name} 안 · 중심까지 ${insideD.round()}m';
+        if (me.spaceId != inside.id) {
+          me.spaceId = inside.id;
+          me.fx = _rng.nextDouble();
+          me.fy = _rng.nextDouble();
+          moved = true;
+        }
+      } else {
+        _status = '📍 어느 space에도 없음 · 가장 가까운 ${nearest.name} ${nearestD.round()}m';
+      }
+    });
+    if (moved) _save();
   }
 
   // ---------- 구성원 ----------
 
   Future<void> _memberMenu(Member m) async {
+    final isMe = m.id == meId;
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -342,6 +522,11 @@ class _HomePageState extends State<HomePage> {
                 ),
               const Divider(),
               ListTile(
+                leading: Icon(isMe ? Icons.person_off : Icons.my_location),
+                title: Text(isMe ? '내 캐릭터 해제' : '내 캐릭터로 지정'),
+                onTap: () => Navigator.pop(ctx, 'me'),
+              ),
+              ListTile(
                 leading: const Icon(Icons.edit),
                 title: const Text('구성원 수정'),
                 onTap: () => Navigator.pop(ctx, 'edit'),
@@ -368,6 +553,10 @@ class _HomePageState extends State<HomePage> {
         });
         _save();
       }
+    } else if (action == 'me') {
+      setState(() => meId = isMe ? null : m.id);
+      if (isMe && _tracking) await _stopTracking();
+      _save();
     } else if (action == 'edit') {
       await _editMember(m);
     } else if (action == 'delete') {
@@ -420,7 +609,12 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (ok != true) return;
-    setState(() => members.removeWhere((x) => x.id == m.id));
+    final wasMe = m.id == meId;
+    setState(() {
+      members.removeWhere((x) => x.id == m.id);
+      if (wasMe) meId = null;
+    });
+    if (wasMe && _tracking) await _stopTracking();
     _save();
   }
 
@@ -452,7 +646,7 @@ class _HomePageState extends State<HomePage> {
             ),
             ListTile(
               leading: const Icon(Icons.edit),
-              title: const Text('수정'),
+              title: const Text('수정 (위치/반경 설정)'),
               onTap: () => Navigator.pop(ctx, 'edit'),
             ),
             ListTile(
@@ -485,9 +679,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _deleteSpace(Space space) async {
     if (spaces.length <= 1) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('마지막 space는 삭제할 수 없어요')),
-      );
+      _snack('마지막 space는 삭제할 수 없어요');
       return;
     }
     final count = members.where((m) => m.spaceId == space.id).length;
@@ -540,6 +732,14 @@ class _HomePageState extends State<HomePage> {
         title: const Text('우리 가족 Space'),
         actions: [
           IconButton(
+            tooltip: _tracking ? '위치 추적 끄기' : '위치 추적 켜기',
+            icon: Icon(
+              _tracking ? Icons.location_on : Icons.location_off_outlined,
+              color: _tracking ? Colors.teal : null,
+            ),
+            onPressed: _toggleTracking,
+          ),
+          IconButton(
             tooltip: '초기화',
             icon: const Icon(Icons.restart_alt),
             onPressed: _reset,
@@ -573,7 +773,14 @@ class _HomePageState extends State<HomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('캐릭터를 누르면 이동/수정/삭제, space의 ⋮ 버튼으로 수정/삭제'),
+                const Text('캐릭터를 누르면 이동/지정/수정/삭제, space의 ⋮ 버튼으로 수정/삭제'),
+                if (_tracking && _status.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(_status,
+                      style: TextStyle(
+                          color: Theme.of(context).colorScheme.primary,
+                          fontWeight: FontWeight.w600)),
+                ],
                 const SizedBox(height: 12),
                 LayoutBuilder(
                   builder: (context, constraints) {
@@ -619,6 +826,7 @@ class _HomePageState extends State<HomePage> {
 
     final left = (idx % 2) * (cardW + gap) + 8 + m.fx * roamW;
     final top = (idx ~/ 2) * (cardH + gap) + headerH + m.fy * roamH;
+    final isMe = m.id == meId;
 
     return AnimatedPositioned(
       key: ValueKey(m.id),
@@ -632,15 +840,37 @@ class _HomePageState extends State<HomePage> {
         onTap: () => _memberMenu(m),
         child: Column(
           children: [
-            _Avatar(
-              emoji: m.emoji,
-              color: m.color,
-              photo: m.photoBytes,
-              size: 40,
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                _Avatar(
+                  emoji: m.emoji,
+                  color: m.color,
+                  photo: m.photoBytes,
+                  size: 40,
+                ),
+                if (isMe)
+                  Positioned(
+                    right: -4,
+                    top: -4,
+                    child: Container(
+                      padding: const EdgeInsets.all(1),
+                      decoration: const BoxDecoration(
+                        color: Colors.white,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.my_location,
+                          size: 14, color: Colors.teal),
+                    ),
+                  ),
+              ],
             ),
             const SizedBox(height: 2),
             Text(m.name,
-                style: const TextStyle(fontSize: 11),
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: isMe ? FontWeight.bold : FontWeight.normal,
+                ),
                 overflow: TextOverflow.ellipsis),
           ],
         ),
@@ -676,6 +906,8 @@ class _SpaceCard extends StatelessWidget {
                 style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
               ),
             ),
+            if (space.hasLocation)
+              Icon(Icons.location_on, size: 16, color: space.color),
             IconButton(
               tooltip: '수정/삭제',
               icon: const Icon(Icons.more_vert, size: 20),
@@ -702,6 +934,11 @@ class _SpaceDialogState extends State<_SpaceDialog> {
   late final TextEditingController _controller;
   late String _icon;
   late Color _color;
+  double? _lat;
+  double? _lng;
+  late double _radius;
+  bool _locating = false;
+  String? _locError;
 
   bool get _isEdit => widget.initial != null;
 
@@ -711,12 +948,33 @@ class _SpaceDialogState extends State<_SpaceDialog> {
     _controller = TextEditingController(text: widget.initial?.name ?? '');
     _icon = widget.initial?.icon ?? kSpaceIcons.first;
     _color = widget.initial?.color ?? kSpaceColors.first;
+    _lat = widget.initial?.lat;
+    _lng = widget.initial?.lng;
+    _radius = (widget.initial?.radius ?? 100).clamp(50.0, 500.0);
   }
 
   @override
   void dispose() {
     _controller.dispose();
     super.dispose();
+  }
+
+  Future<void> _setHere() async {
+    setState(() {
+      _locating = true;
+      _locError = null;
+    });
+    final r = await fetchCurrentPosition();
+    if (!mounted) return;
+    setState(() {
+      _locating = false;
+      if (r.pos != null) {
+        _lat = r.pos!.latitude;
+        _lng = r.pos!.longitude;
+      } else {
+        _locError = r.error;
+      }
+    });
   }
 
   void _submit() {
@@ -729,12 +987,16 @@ class _SpaceDialogState extends State<_SpaceDialog> {
         name,
         _icon,
         _color,
+        lat: _lat,
+        lng: _lng,
+        radius: _radius,
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final hasLoc = _lat != null && _lng != null;
     return AlertDialog(
       title: Text(_isEdit ? 'Space 수정' : 'Space 추가'),
       content: SingleChildScrollView(
@@ -804,6 +1066,59 @@ class _SpaceDialogState extends State<_SpaceDialog> {
                     ),
                   ),
               ],
+            ),
+            const SizedBox(height: 16),
+            const Text('위치 (자동 이동용)'),
+            const SizedBox(height: 6),
+            Text(
+              hasLoc
+                  ? '위도 ${_lat!.toStringAsFixed(5)}, 경도 ${_lng!.toStringAsFixed(5)}'
+                  : '위치 미설정',
+              style: TextStyle(
+                color: hasLoc ? Colors.black87 : Colors.grey,
+                fontSize: 13,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _locating ? null : _setHere,
+                  icon: _locating
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.my_location, size: 18),
+                  label: Text(_locating ? '확인 중...' : '현재 위치로 설정'),
+                ),
+                if (hasLoc)
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _lat = null;
+                      _lng = null;
+                    }),
+                    child: const Text('위치 지우기'),
+                  ),
+              ],
+            ),
+            if (_locError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(_locError!,
+                    style: const TextStyle(color: Colors.red, fontSize: 12)),
+              ),
+            const SizedBox(height: 8),
+            Text('반경 ${_radius.round()}m'),
+            Slider(
+              min: 50,
+              max: 500,
+              divisions: 9,
+              value: _radius,
+              label: '${_radius.round()}m',
+              onChanged: (v) => setState(() => _radius = v),
             ),
           ],
         ),
